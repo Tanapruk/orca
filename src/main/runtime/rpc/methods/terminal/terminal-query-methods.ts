@@ -25,8 +25,28 @@ import {
   TerminalResolvePane,
   TerminalSetPaneTitle
 } from '../../../../../shared/rpc-contract/terminal/terminal-unary-params'
+import type { OrcaRuntimeService } from '../../../orca-runtime'
+import { readTerminalComposerTypedText } from '#shared/terminal/input/terminal-composer-draft'
 import { isClientOnlyUnverifiableInspection } from '#shared/terminal/pty/lifecycle/terminal-process-inspection'
 import type { RpcResultByMethod } from '#shared/rpc-contract/rpc-result-by-method'
+
+/** Whether the composer holds unsent text a screen read lacks (a box only its agent's own reader
+ *  knows) or cuts short (one scrolled out of view). */
+async function isDraftIncomplete(
+  runtime: OrcaRuntimeService,
+  handle: string,
+  draft: string | undefined
+): Promise<boolean> {
+  const ptyId = runtime.parts.input.handlePtyId(handle)
+  if (!ptyId) {
+    return false
+  }
+  if (!draft) {
+    return (await runtime.parts.input.readUnsentText(ptyId)) === true
+  }
+  const cursor = runtime.parts.screens.readCaughtUpCursor(ptyId)
+  return cursor !== null && readTerminalComposerTypedText(cursor) === null
+}
 
 export const TERMINAL_QUERY_METHODS = [
   defineMethod({
@@ -167,13 +187,19 @@ export const TERMINAL_QUERY_METHODS = [
     share: 'not-shared',
     callers: { phone: 'execution-host', teammate: { class: 'scoped', hostWindow: 'none' } },
     params: TerminalRead,
-    handler: async (params, { runtime }) => ({
-      terminal: await runtime.parts.queries.readTerminal(params.terminal, {
+    handler: async (params, { runtime }) => {
+      const terminal = await runtime.parts.queries.readTerminal(params.terminal, {
         cursor: params.cursor,
         limit: params.limit,
         screen: params.screen
       })
-    })
+      return {
+        terminal:
+          params.screen && (await isDraftIncomplete(runtime, params.terminal, terminal.draft))
+            ? { ...terminal, draftIncomplete: true as const }
+            : terminal
+      }
+    }
   }),
   defineMethod({
     name: 'terminal.inspectProcess',

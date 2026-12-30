@@ -358,6 +358,7 @@ function launchElectron({ profileDir, cdpPort, wsPort, appLogPath, freshData = f
     env.ORCA_E2E_HOME_DIR = WIN_HOME
   } else {
     // macOS keeps runner's own HOME so Keychain lookup works pathlessly.
+    env.ORCA_E2E_HOME_DIR = env.HOME
     mkdirSync(join(env.HOME, '.gemini', 'antigravity-cli'), { recursive: true })
   }
 
@@ -856,7 +857,7 @@ async function launchChatAndWait(page, worktreeId, promptText, eventsPath, expec
     prompt: { text: promptText, delivery: 'submit' },
     sessionOptions: { model: 'gemini-4-neon' }
   })
-  const sessionId = launched.sessionId
+  const sessionId = launched.outcome?.sessionId || launched.sessionId
   if (!sessionId) throw new Error(`Expected structured chat sessionId, got ${JSON.stringify(launched)}`)
   const firstPrompt = await waitForEvent(
     eventsPath,
@@ -1074,7 +1075,7 @@ async function runCase2aTerminal({ tag, ids, worktreeId }) {
     await sleep(1000)
 
     const terminalHostProof = inspectLiveTerminalHost()
-    const termHandle = launched.handle
+    const termHandle = launched.outcome?.handle || launched.handle
     const beforeLimitIdx = readJsonl(eventsPath).length
     await rpc(page, 'terminal.send', { terminal: termHandle, text: 'TRIGGER_LIMIT_A', enter: true })
 

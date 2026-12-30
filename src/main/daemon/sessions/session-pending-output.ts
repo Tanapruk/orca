@@ -1,5 +1,9 @@
 import { jsonBytes, REPLY_MAX_BYTES } from '../emulation/reply-sized-snapshot'
-import type { PendingOutputRecord, TakePendingOutputResult } from '../protocol/daemon-rpc-contract'
+import type {
+  PendingOutputRecord,
+  PendingOutputTail,
+  TakePendingOutputResult
+} from '../protocol/daemon-rpc-contract'
 import type { TerminalSnapshot } from '../protocol/terminal-snapshot'
 import {
   clearsNormalScreen,
@@ -12,12 +16,11 @@ const SEGMENT_MAX_BYTES = PENDING_OUTPUT_MAX_BYTES / 2
 const BASE_MAX_CHARS = 512 * 1024
 
 /** `base` is the screen the records continue from; null when they continue the previous take. */
-type Segment = {
-  base: TerminalSnapshot | null
+export type PendingOutputPart = { base: TerminalSnapshot | null; records: PendingOutputRecord[] }
+type Segment = PendingOutputPart & {
   startsInAlternate?: boolean
   /** An escape sequence that the output before the records left unfinished. */
   lead: string
-  records: PendingOutputRecord[]
   bytes: number
 }
 
@@ -44,6 +47,16 @@ const leadAfter = ({ lead, records }: Segment): string => {
 const clearsScrollback = ({ lead, records, startsInAlternate }: Segment): boolean =>
   clearsNormalScreen([{ kind: 'output', data: lead }, ...records], startsInAlternate)
 
+function toSegment({ base, records }: PendingOutputPart, lead: string): Segment {
+  return {
+    base,
+    startsInAlternate: base?.modes.alternateScreen,
+    lead,
+    records: records.slice(),
+    bytes: records.reduce((sum, r) => sum + (r.kind === 'output' ? r.data.length : 8), 0)
+  }
+}
+
 export class SessionPendingOutputBuffer {
   private older: Segment | null = null
   private newest = emptySegment()
@@ -67,18 +80,22 @@ export class SessionPendingOutputBuffer {
     pendingOutputSeq: number
     pendingOutputOverflowed: boolean
     pendingOutputClearSeq?: number
+    pendingOutputParts?: readonly PendingOutputPart[]
     checkpoint: { partialEscapeTailAnsi: string }
   }): void {
     this.clear()
-    this.newest.records = state.pendingOutputRecords.slice()
-    if (this.newest.records.length > 0) {
-      this.newest.startsInAlternate = undefined
-    } else {
-      // A clear can be split over the handover.
-      this.newest.lead = unfinishedSequence(state.checkpoint.partialEscapeTailAnsi)
-    }
-    for (const r of this.newest.records) {
-      this.newest.bytes += r.kind === 'output' ? r.data.length : 8
+    const records = state.pendingOutputRecords.slice()
+    // A clear can be split over the handover.
+    const lead =
+      records.length > 0 ? '' : unfinishedSequence(state.checkpoint.partialEscapeTailAnsi)
+    this.newest = toSegment({ base: null, records }, lead)
+    for (const [index, part] of (state.pendingOutputParts ?? []).entries()) {
+      const before = index > 0 ? this.newest : null
+      const partLead = part.base
+        ? unfinishedSequence(part.base.pendingEscapeTailAnsi ?? '')
+        : before && leadAfter(before)
+      this.older = before
+      this.newest = toSegment(part, partLead ?? '')
     }
     this.seq = state.pendingOutputSeq
     this.overflowed = state.pendingOutputOverflowed
@@ -141,7 +158,7 @@ export class SessionPendingOutputBuffer {
       ? takeSnapshot(() => jsonBytes([this.records, releasedHeldBytes]))
       : null
     const { records, overflowed, lastClearSeq } = this
-    const overflowTail = overflowed && wantsOverflowTail ? this.keptTail() : undefined
+    const overflowTail = wantsOverflowTail ? this.overflowTail : undefined
     this.clear()
     this.clearSeq = lastClearSeq
     if (includeSnapshot || records.length > 0) {
@@ -185,8 +202,21 @@ export class SessionPendingOutputBuffer {
     }
   }
 
-  private keptTail(): TakePendingOutputResult['overflowTail'] {
+  /** The same as `overflowTail`, still in parts: joined, they would grow with every takeover. */
+  get overflowParts(): PendingOutputPart[] | undefined {
+    if (!this.overflowTail) {
+      return undefined
+    }
+    const parts = this.older?.base ? [this.older, this.newest] : [this.newest]
+    return parts.map(({ base, records }) => ({ base, records }))
+  }
+
+  /** The output kept from an overflow, with the screen it continues from. */
+  get overflowTail(): PendingOutputTail | undefined {
     const { older, newest } = this
+    if (!this.overflowed) {
+      return undefined
+    }
     if (older?.base) {
       return { base: older.base, records: [...older.records, ...newest.records] }
     }

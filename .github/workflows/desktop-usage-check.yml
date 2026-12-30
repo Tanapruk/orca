@@ -1,0 +1,358 @@
+name: Desktop usage check
+
+on:
+  push:
+    branches:
+      - desktop-usage-check-9c4e
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Desktop check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      ORCA_BACKGROUND_LAUNCH: '1'
+      HOURLY_TAG: v1.4.328-hourly.202612300801
+      MAC_PKG_NAME: Orca-1.4.328-hourly.202612300801-arm64-mac.zip
+      MAC_PKG_SHA256: fc9b5197845cbe700520a87d4e4db4a79376eb67031d4ec866e53128f486793c
+      WIN_PKG_NAME: orca-windows-setup.exe
+      WIN_PKG_SHA256: e5656d581b77bd4e1dd83adf5459f6a85e705081a5e7f46bdf710fab69bd3e0d
+      HEAD_SHA: 295f8cc4313227bf65da68cebf53ec7622f2190b
+      BASE_SHA: 436b90880b800a747e81eabcb8cf687d4bee81d0
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 20
+          persist-credentials: false
+
+      - name: Verify clean head tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          git cat-file -e "${HEAD_SHA}^{commit}"
+          git cat-file -e "${BASE_SHA}^{commit}"
+          DIFF_OUT="$(git diff "${HEAD_SHA}" -- ':!.github/workflows/desktop-usage-check.yml' ':!.check-harness/*')"
+          if [ -n "$DIFF_OUT" ]; then
+            echo "Unexpected product diff against ${HEAD_SHA}"
+            exit 1
+          fi
+          echo "Verified zero product diff from ${HEAD_SHA}"
+
+      - name: Install Node dependencies and native runtime
+        uses: ./.github/actions/install-node-dependencies
+        with:
+          restore-xterm-build: 'true'
+          native-runtime: electron
+          persist-native-cache: 'false'
+          cache-electron-package: 'true'
+
+      - name: Build head and base bundles
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            WORK_DIR="/var/tmp/orca-check"
+          else
+            WORK_DIR="C:/work/orca-check"
+          fi
+          mkdir -p "$WORK_DIR/results" "$WORK_DIR/bin"
+          echo "WORK_DIR=$WORK_DIR" >> "$GITHUB_ENV"
+
+          pnpm run build:electron-vite:parallel
+          rm -rf "$WORK_DIR/out-head-main"
+          cp -R out/main "$WORK_DIR/out-head-main"
+
+          git checkout "${BASE_SHA}" -- src/main/
+          pnpm run build:main-bundle
+          rm -rf "$WORK_DIR/out-base-main"
+          cp -R out/main "$WORK_DIR/out-base-main"
+
+          git checkout "${HEAD_SHA}" -- src/main/
+          rm -rf out/main
+          cp -R "$WORK_DIR/out-head-main" out/main
+          echo "Built both head (${HEAD_SHA}) and base (${BASE_SHA}) main bundles"
+
+      - name: Fetch and verify packaged terminal host (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PKG_DIR="$WORK_DIR/pkg"
+          mkdir -p "$PKG_DIR"
+          URL="https://github.com/stablyai/orca-hourly/releases/download/${HOURLY_TAG}/${MAC_PKG_NAME}"
+          curl -fsSL -o "$PKG_DIR/$MAC_PKG_NAME" "$URL"
+          ACTUAL_SHA="$(shasum -a 256 "$PKG_DIR/$MAC_PKG_NAME" | awk '{print $1}')"
+          echo "mac_pkg_sha256=$ACTUAL_SHA"
+          if [ "$ACTUAL_SHA" != "$MAC_PKG_SHA256" ]; then
+            echo "Package checksum mismatch: expected $MAC_PKG_SHA256 got $ACTUAL_SHA"
+            exit 1
+          fi
+          unzip -q "$PKG_DIR/$MAC_PKG_NAME" -d "$PKG_DIR/unpacked"
+          HOST_SRC="$(find "$PKG_DIR/unpacked" -type f -name 'orca-terminal-host' | head -n 1)"
+          if [ -z "$HOST_SRC" ] || [ ! -f "$HOST_SRC" ]; then
+            echo "orca-terminal-host not found in mac package"
+            exit 1
+          fi
+          HOST_SHA="$(shasum -a 256 "$HOST_SRC" | awk '{print $1}')"
+          rm -rf native/orca-terminal-host/.build native/orca-terminal-host/target
+          mkdir -p native/orca-terminal-host/.build/darwin-arm64
+          cp "$HOST_SRC" native/orca-terminal-host/.build/darwin-arm64/orca-terminal-host
+          chmod +x native/orca-terminal-host/.build/darwin-arm64/orca-terminal-host
+          HOST_DEST="$(pwd)/native/orca-terminal-host/.build/darwin-arm64/orca-terminal-host"
+          printf '%s  %s\n%s  %s\n' "$ACTUAL_SHA" "$MAC_PKG_NAME" "$HOST_SHA" "orca-terminal-host" > "$WORK_DIR/results/checksums.txt"
+          echo "CHECK_TERM_HOST_BIN=$HOST_DEST" >> "$GITHUB_ENV"
+          echo "CHECK_TERM_HOST_SHA=$HOST_SHA" >> "$GITHUB_ENV"
+          echo "Verified packaged macOS terminal host: $HOST_SHA"
+
+      - name: Fetch and verify packaged terminal host (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkgDir = Join-Path $env:WORK_DIR 'pkg'
+          New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
+          $pkgFile = Join-Path $pkgDir $env:WIN_PKG_NAME
+          $url = "https://github.com/stablyai/orca-hourly/releases/download/$($env:HOURLY_TAG)/$($env:WIN_PKG_NAME)"
+          & curl.exe -fsSL -o $pkgFile $url
+          if ($LASTEXITCODE -ne 0) { throw "Download failed" }
+          $actualSha = (Get-FileHash $pkgFile -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "win_pkg_sha256=$actualSha"
+          if ($actualSha -ne $env:WIN_PKG_SHA256) {
+            throw "Package checksum mismatch: expected $($env:WIN_PKG_SHA256) got $actualSha"
+          }
+          $stage1 = Join-Path $pkgDir 'stage1'
+          $stage2 = Join-Path $pkgDir 'stage2'
+          & 7z.exe x $pkgFile "-o$stage1" -y | Out-Null
+          $inner = Get-ChildItem -Path $stage1 -Recurse -Filter 'app-64.7z' | Select-Object -First 1
+          if (-not $inner) { throw "app-64.7z not found inside installer" }
+          & 7z.exe x $inner.FullName "-o$stage2" -y | Out-Null
+          $hostSrc = Get-ChildItem -Path $stage2 -Recurse -Filter 'orca-terminal-host.exe' | Select-Object -First 1
+          if (-not $hostSrc) { throw "orca-terminal-host.exe not found inside package" }
+          $hostSha = (Get-FileHash $hostSrc.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $destDir = Join-Path (Get-Location) 'native\orca-terminal-host\.build\win32-x64'
+          Remove-Item -Recurse -Force (Join-Path (Get-Location) 'native\orca-terminal-host\.build') -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+          $hostDest = Join-Path $destDir 'orca-terminal-host.exe'
+          Copy-Item $hostSrc.FullName $hostDest -Force
+          Set-Content -Path (Join-Path $env:WORK_DIR 'results\checksums.txt') -Value @(
+            "$actualSha  $($env:WIN_PKG_NAME)",
+            "$hostSha  orca-terminal-host.exe"
+          )
+          Add-Content -Path $env:GITHUB_ENV -Value "CHECK_TERM_HOST_BIN=$hostDest"
+          Add-Content -Path $env:GITHUB_ENV -Value "CHECK_TERM_HOST_SHA=$hostSha"
+          Write-Host "Verified packaged Windows terminal host: $hostSha"
+
+      - name: Compile stand-in and prepare store (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          NODE_BIN="$(command -v node)"
+          echo "NODE_BIN=$NODE_BIN" >> "$GITHUB_ENV"
+          cp .check-harness/agy-impl.mjs "$WORK_DIR/bin/agy-impl.mjs"
+          clang -O2 \
+            -DNODE_BIN="\"$NODE_BIN\"" \
+            -DSCRIPT_PATH="\"$WORK_DIR/bin/agy-impl.mjs\"" \
+            .check-harness/agy-mac.c \
+            -o "$WORK_DIR/bin/agy"
+          chmod +x "$WORK_DIR/bin/agy"
+
+          # Record original keychain defaults so cleanup restores them
+          security list-keychains -d user > "$WORK_DIR/orig-keychains.txt" || true
+          security default-keychain -d user > "$WORK_DIR/orig-default-kc.txt" || true
+
+          KC="$WORK_DIR/fixture.keychain-db"
+          KC_PW="$(openssl rand -hex 20)"
+          rm -f "$KC"
+          security create-keychain -p "$KC_PW" "$KC"
+          security unlock-keychain -p "$KC_PW" "$KC"
+          security set-keychain-settings "$KC"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KC_PW" "$KC"
+          security list-keychains -d user -s "$KC"
+          security default-keychain -d user -s "$KC"
+
+          # Verify pathless lookup works on throwaway keychain
+          security add-generic-password -A -s gemini -a probe-test -w ok "$KC"
+          PROBE_VAL="$(security find-generic-password -s gemini -a probe-test -w)"
+          test "$PROBE_VAL" = "ok"
+          security delete-generic-password -s gemini -a probe-test "$KC"
+
+          mkdir -p "$HOME/.gemini/antigravity-cli"
+          printf '11111111-2222-4333-8444-555555555555' > "$HOME/.gemini/antigravity-cli/installation_id"
+
+          echo "CHECK_MAC_KEYCHAIN=$KC" >> "$GITHUB_ENV"
+          echo "CHECK_MAC_KEYCHAIN_PW=$KC_PW" >> "$GITHUB_ENV"
+
+      - name: Compile stand-in and prepare store (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $nodeBin = (Get-Command node.exe).Source
+          $binDir = Join-Path $env:WORK_DIR 'bin'
+          Copy-Item '.check-harness\agy-impl.mjs' (Join-Path $binDir 'agy-impl.mjs') -Force
+          Set-Content -Path (Join-Path $binDir 'node-path.txt') -Value $nodeBin -NoNewline
+
+          $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          if (-not (Test-Path $csc)) { throw "csc.exe not found at $csc" }
+          & $csc /nologo /optimize "/out:$binDir\agy.exe" '.check-harness\agy-win.cs'
+          if ($LASTEXITCODE -ne 0) { throw "Failed compiling agy.exe" }
+          & $csc /nologo /optimize "/out:$binDir\cred-win.exe" '.check-harness\cred-win.cs'
+          if ($LASTEXITCODE -ne 0) { throw "Failed compiling cred-win.exe" }
+          & $csc /nologo /optimize "/out:$binDir\sleep-helper.exe" '.check-harness\sleep-helper.cs'
+          if ($LASTEXITCODE -ne 0) { throw "Failed compiling sleep-helper.exe" }
+
+          & "$binDir\cred-win.exe" delete gemini:antigravity
+          & "$binDir\cred-win.exe" delete gemini:antigravity-unified
+          $h1 = (& "$binDir\cred-win.exe" hash gemini:antigravity).Trim()
+          $h2 = (& "$binDir\cred-win.exe" hash gemini:antigravity-unified).Trim()
+          if ($h1 -ne 'ABSENT' -or $h2 -ne 'ABSENT') {
+            throw "Unexpected pre-existing credentials: $h1 / $h2"
+          }
+
+          $cliDir = Join-Path $env:WORK_DIR 'win-home\.gemini\antigravity-cli'
+          New-Item -ItemType Directory -Force -Path $cliDir | Out-Null
+          Set-Content -Path (Join-Path $cliDir 'installation_id') -Value '11111111-2222-4333-8444-555555555555' -NoNewline
+          Add-Content -Path $env:GITHUB_ENV -Value "NODE_BIN=$nodeBin"
+
+      - name: Enable outbound network block and run suite (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Probe direct outbound BEFORE firewall
+          sudo -u "$USER" -g 12 curl --noproxy '*' --connect-timeout 4 -ksI https://1.1.1.1 >/dev/null
+          echo "Direct outbound succeeded before firewall"
+
+          cat <<'EOF' | sudo pfctl -f -
+          pass quick on lo0 all flags S/SA keep state
+          block return out quick proto tcp all group = 12
+          block return out quick proto udp all group = 12
+          EOF
+          sudo pfctl -E || true
+          sudo pfctl -sr > "$WORK_DIR/results/firewall.txt"
+
+          # Verify outbound blocked for test group 12, runner still online
+          set +e
+          sudo -u "$USER" -g 12 curl --noproxy '*' --connect-timeout 4 -ksI https://1.1.1.1 >/dev/null 2>&1
+          BLOCKED_CODE=$?
+          set -e
+          echo "Blocked probe exit code for group 12: $BLOCKED_CODE" >> "$WORK_DIR/results/firewall.txt"
+          if [ "$BLOCKED_CODE" -eq 0 ]; then
+            echo "Firewall failed to block group 12"
+            exit 1
+          fi
+          curl --noproxy '*' --connect-timeout 4 -ksI https://1.1.1.1 >/dev/null
+          echo "Runner outbound still online" >> "$WORK_DIR/results/firewall.txt"
+
+          sudo -u "$USER" -g 12 env \
+            HOME="$HOME" \
+            CHECK_WORKTREE="$(pwd)" \
+            CHECK_WORK_DIR="$WORK_DIR" \
+            CHECK_BIN_DIR="$WORK_DIR/bin" \
+            CHECK_OUT_DIR="$WORK_DIR/results" \
+            CHECK_TERM_HOST_BIN="$CHECK_TERM_HOST_BIN" \
+            CHECK_TERM_HOST_SHA="$CHECK_TERM_HOST_SHA" \
+            CHECK_MAC_KEYCHAIN="$CHECK_MAC_KEYCHAIN" \
+            CHECK_MAC_KEYCHAIN_PW="$CHECK_MAC_KEYCHAIN_PW" \
+            CHECK_HEAD_MAIN_DIR="$WORK_DIR/out-head-main" \
+            CHECK_BASE_MAIN_DIR="$WORK_DIR/out-base-main" \
+            "$NODE_BIN" .check-harness/run-suite.mjs
+
+      - name: Enable outbound network block and run suite (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $curlExe = (Get-Command curl.exe).Source
+          $electronExe = Join-Path (Get-Location) 'node_modules\electron\dist\electron.exe'
+          $agyExe = Join-Path $env:WORK_DIR 'bin\agy.exe'
+          $helperExe = Join-Path $env:WORK_DIR 'bin\sleep-helper.exe'
+          $nodeExe = $env:NODE_BIN
+          $termHostExe = $env:CHECK_TERM_HOST_BIN
+
+          & $curlExe --noproxy '*' --connect-timeout 4 -ksI https://1.1.1.1 | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Pre-firewall outbound probe failed" }
+
+          & netsh advfirewall set allprofiles state on | Out-Null
+          $extIpv4 = '0.0.0.0-126.255.255.255,128.0.0.0-255.255.255.255'
+          $extIpv6 = '2000::/3,fc00::/7,fe80::/10'
+          $targets = @(
+            @{ name = 'DesktopCheck-Curl'; prog = $curlExe },
+            @{ name = 'DesktopCheck-Electron'; prog = $electronExe },
+            @{ name = 'DesktopCheck-Agy'; prog = $agyExe },
+            @{ name = 'DesktopCheck-Node'; prog = $nodeExe },
+            @{ name = 'DesktopCheck-TermHost'; prog = $termHostExe },
+            @{ name = 'DesktopCheck-Helper'; prog = $helperExe }
+          )
+          foreach ($t in $targets) {
+            & netsh advfirewall firewall add rule "name=$($t.name)" dir=out action=block profile=any "program=$($t.prog)" "remoteip=$extIpv4" enable=yes | Out-Null
+            & netsh advfirewall firewall add rule "name=$($t.name)-v6" dir=out action=block profile=any "program=$($t.prog)" "remoteip=$extIpv6" enable=yes | Out-Null
+          }
+
+          $fwLog = Join-Path $env:WORK_DIR 'results\firewall.txt'
+          & netsh advfirewall firewall show rule name="DesktopCheck-Electron" verbose > $fwLog
+          & $curlExe --noproxy '*' --connect-timeout 4 -ksI https://1.1.1.1 2>$null
+          $blockedCode = $LASTEXITCODE
+          Add-Content -Path $fwLog -Value "Blocked curl exit code: $blockedCode"
+          if ($blockedCode -eq 0) { throw "Firewall failed to block outbound curl" }
+
+          $env:CHECK_WORKTREE = (Get-Location).Path
+          $env:CHECK_WORK_DIR = $env:WORK_DIR
+          $env:CHECK_BIN_DIR = Join-Path $env:WORK_DIR 'bin'
+          $env:CHECK_OUT_DIR = Join-Path $env:WORK_DIR 'results'
+          $env:CHECK_HEAD_MAIN_DIR = Join-Path $env:WORK_DIR 'out-head-main'
+          $env:CHECK_BASE_MAIN_DIR = Join-Path $env:WORK_DIR 'out-base-main'
+          & $nodeExe '.check-harness\run-suite.mjs'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Cleanup (macOS)
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          sudo pfctl -F rules || true
+          if [ -n "${WORK_DIR:-}" ]; then
+            if [ -f "$WORK_DIR/orig-default-kc.txt" ]; then
+              ORIG_DEF="$(tr -d '" \n' < "$WORK_DIR/orig-default-kc.txt")"
+              if [ -n "$ORIG_DEF" ]; then
+                security list-keychains -d user -s "$ORIG_DEF" || true
+                security default-keychain -d user -s "$ORIG_DEF" || true
+              fi
+            fi
+            rm -f "$WORK_DIR/fixture.keychain-db" "$WORK_DIR/fixture-template.keychain-db" || true
+          fi
+          rm -rf "$HOME/.gemini" || true
+
+      - name: Cleanup (Windows)
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($n in @('DesktopCheck-Curl','DesktopCheck-Electron','DesktopCheck-Agy','DesktopCheck-Node','DesktopCheck-TermHost','DesktopCheck-Helper')) {
+            & netsh advfirewall firewall delete rule "name=$n" 2>$null | Out-Null
+            & netsh advfirewall firewall delete rule "name=$n-v6" 2>$null | Out-Null
+          }
+          $cred = Join-Path $env:WORK_DIR 'bin\cred-win.exe'
+          if (Test-Path $cred) {
+            & $cred delete gemini:antigravity
+            & $cred delete gemini:antigravity-unified
+            $h1 = (& $cred hash gemini:antigravity).Trim()
+            $h2 = (& $cred hash gemini:antigravity-unified).Trim()
+            Set-Content -Path (Join-Path $env:WORK_DIR 'results\cleanup-creds.txt') -Value "antigravity=$h1 antigravity-unified=$h2"
+          }
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: desktop-check-${{ matrix.os }}
+          path: ${{ env.WORK_DIR }}/results
+          retention-days: 3

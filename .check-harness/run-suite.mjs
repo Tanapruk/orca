@@ -696,10 +696,10 @@ async function seedTemplate() {
     })
     await rpc(page, 'settings.update', {
       machineName: 'Local Machine',
+      agentDefaultSurface: 'chat',
       automaticAccountSwitching: true,
       nativeChatAutoContinueAfterUsageLimit: true,
       agentStatusHooksEnabled: true,
-      automaticUpdateMode: 'off',
       pausedAccounts: { antigravity: [] }
     })
 

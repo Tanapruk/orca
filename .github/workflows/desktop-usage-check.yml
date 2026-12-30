@@ -176,7 +176,6 @@ jobs:
           security create-keychain -p "$KC_PW" "$KC"
           security unlock-keychain -p "$KC_PW" "$KC"
           security set-keychain-settings "$KC"
-          security set-key-partition-list -S apple-tool:,apple: -s -k "$KC_PW" "$KC"
           security list-keychains -d user -s "$KC"
           security default-keychain -d user -s "$KC"
 

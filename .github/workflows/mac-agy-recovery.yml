@@ -1,0 +1,48 @@
+name: Desktop account recovery verification
+on:
+  push:
+    branches: [mac-agy-recovery-check]
+permissions:
+  contents: read
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: [1dd8e40a03175d2816f3e516d0641cbf99db2577, af9f2662d9df37af66b162be477286ba3deeb5d1]
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      ORCA_BACKGROUND_LAUNCH: '1'
+      QA_HEAD: ${{ matrix.revision }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Stage desktop scenarios
+        run: cp config/scripts/desktop-recovery.cjs "$RUNNER_TEMP/desktop.cjs"
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.revision }}
+          persist-credentials: false
+      - uses: ./.github/actions/install-node-dependencies
+        with:
+          native-runtime: electron
+          cache-pnpm-store: 'false'
+          persist-native-cache: 'false'
+      - name: Build and verify desktop
+        shell: bash
+        env:
+          QA_HOST: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$QA_HOST" = github-hosted
+          test "$(git rev-parse HEAD)" = "$QA_HEAD"
+          pnpm run build:electron-vite --mode e2e > "$RUNNER_TEMP/build.log" 2>&1
+          curl -fsSL https://antigravity.google/cli/install.sh | bash > "$RUNNER_TEMP/setup.log" 2>&1
+          for exe in "$HOME/.local/bin/agy" "$HOME/.agy/bin/agy" "$HOME/.antigravity/bin/agy" "$HOME/.local/share/agy/bin/agy" "$(command -v agy || true)"; do
+            if test -x "$exe"; then export QA_AGY="$exe"; break; fi
+          done
+          test -n "${QA_AGY:-}" || { echo 'RECOVERY missing CLI'; exit 1; }
+          export PATH="$(dirname "$QA_AGY"):$PATH"
+          node "$RUNNER_TEMP/desktop.cjs"

@@ -1,0 +1,189 @@
+name: Shell environment check
+
+on:
+  push:
+    branches:
+      - shell-env-check-a
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    name: macOS shell environment check
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      ORCA_BACKGROUND_LAUNCH: '1'
+      NODE_OPTIONS: --max-old-space-size=4096
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify architecture
+        run: test "$(uname -m)" = arm64
+
+      - name: Install Node dependencies
+        uses: ./.github/actions/install-node-dependencies
+        with:
+          native-runtime: electron
+
+      - name: Prepare packaged terminal host
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p native/orca-terminal-host/.build/darwin-arm64 results/mac
+          if gh release download v1.4.328-hourly.202612300301 \
+            --repo stablyai/orca-hourly \
+            -p 'Orca-1.4.328-hourly.202612300301-arm64-mac.zip' \
+            -D /tmp/host-pkg; then
+            shasum -a 256 /tmp/host-pkg/Orca-1.4.328-hourly.202612300301-arm64-mac.zip > results/mac/checksums.txt
+            unzip -p /tmp/host-pkg/Orca-1.4.328-hourly.202612300301-arm64-mac.zip \
+              'Orca.app/Contents/Resources/bin/orca-terminal-host' \
+              > native/orca-terminal-host/.build/darwin-arm64/orca-terminal-host
+            chmod +x native/orca-terminal-host/.build/darwin-arm64/orca-terminal-host
+            rm -rf /tmp/host-pkg
+          else
+            node config/scripts/native-build/build-orca-terminal-host.mjs
+          fi
+          shasum -a 256 native/orca-terminal-host/.build/darwin-arm64/orca-terminal-host >> results/mac/checksums.txt
+          native/orca-terminal-host/.build/darwin-arm64/orca-terminal-host --version >> results/mac/checksums.txt
+
+      - name: Build head desktop
+        run: |
+          set -euo pipefail
+          git diff --exit-code d8b770ac906a4d5531d8686d70278676ab227e29 -- src/
+          pnpm run build:electron-vite
+
+      - name: Run head cases
+        run: |
+          set -euo pipefail
+          node .github/shell-env-check/run.mjs --tag head --platform mac --out-dir results/mac --cases 1,2,3,4,5
+
+      - name: Build base main bundle
+        run: |
+          set -euo pipefail
+          git cat-file -e f6470c36e275b0818cbcc97f939c2cf66f3fc143 || git fetch --no-tags origin f6470c36e275b0818cbcc97f939c2cf66f3fc143
+          rm -f src/main/shell-environment/shell-bookkeeping-variables.ts
+          git checkout f6470c36e275b0818cbcc97f939c2cf66f3fc143 -- src/
+          git diff --exit-code f6470c36e275b0818cbcc97f939c2cf66f3fc143 -- src/
+          pnpm run build:main-bundle
+
+      - name: Run base cases
+        run: |
+          set -euo pipefail
+          node .github/shell-env-check/run.mjs --tag base --platform mac --out-dir results/mac --cases 1,2
+
+      - name: Upload macOS results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-shell-check-results
+          path: |
+            results/mac/*.jsonl
+            results/mac/*.json
+            results/mac/*.txt
+            results/mac/*.log
+          retention-days: 7
+
+  windows:
+    name: Windows shell environment check
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      ORCA_BACKGROUND_LAUNCH: '1'
+      NODE_OPTIONS: --max-old-space-size=4096
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Node dependencies
+        uses: ./.github/actions/install-node-dependencies
+        with:
+          native-runtime: electron
+
+      - name: Prepare packaged terminal host
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p native/orca-terminal-host/.build/win32-x64 results/windows
+          if gh release download v1.4.328-hourly.202612300301 \
+            --repo stablyai/orca-hourly \
+            -p 'orca-windows-setup.exe' \
+            -D "$RUNNER_TEMP/host-pkg"; then
+            sha256sum "$RUNNER_TEMP/host-pkg/orca-windows-setup.exe" > results/windows/checksums.txt
+            7z e -y -o"$RUNNER_TEMP/host-pkg/inner" "$RUNNER_TEMP/host-pkg/orca-windows-setup.exe" '$PLUGINSDIR/app-64.7z' >/dev/null 2>&1 || true
+            if test -f "$RUNNER_TEMP/host-pkg/inner/app-64.7z"; then
+              7z e -y -o"$RUNNER_TEMP/host-pkg/out" "$RUNNER_TEMP/host-pkg/inner/app-64.7z" 'resources/bin/orca-terminal-host.exe' >/dev/null 2>&1 || true
+            fi
+          fi
+          if test -f "$RUNNER_TEMP/host-pkg/out/orca-terminal-host.exe"; then
+            cp "$RUNNER_TEMP/host-pkg/out/orca-terminal-host.exe" native/orca-terminal-host/.build/win32-x64/orca-terminal-host.exe
+            rm -rf "$RUNNER_TEMP/host-pkg"
+          else
+            rm -rf "$RUNNER_TEMP/host-pkg"
+            node config/scripts/native-build/build-orca-terminal-host.mjs
+          fi
+          sha256sum native/orca-terminal-host/.build/win32-x64/orca-terminal-host.exe >> results/windows/checksums.txt
+          native/orca-terminal-host/.build/win32-x64/orca-terminal-host.exe --version >> results/windows/checksums.txt
+
+      - name: Install guarded PowerShell profile
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $winPsProfile = powershell.exe -NoLogo -NoProfile -Command 'Write-Output $PROFILE'
+          $dir = Split-Path -Parent $winPsProfile
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Copy-Item -LiteralPath '.github/shell-env-check/standin-profile.ps1' -Destination $winPsProfile -Force
+          powershell.exe -NoLogo -NoProfile -Command 'Set-ExecutionPolicy -Scope CurrentUser RemoteSigned -Force'
+          Write-Host "Profile ready"
+
+      - name: Build head desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --exit-code d8b770ac906a4d5531d8686d70278676ab227e29 -- src/
+          pnpm run build:electron-vite
+
+      - name: Run head cases
+        shell: bash
+        run: |
+          set -euo pipefail
+          node .github/shell-env-check/run.mjs --tag head --platform windows --out-dir results/windows --cases 1,2,4,5
+
+      - name: Build base main bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          git cat-file -e f6470c36e275b0818cbcc97f939c2cf66f3fc143 || git fetch --no-tags origin f6470c36e275b0818cbcc97f939c2cf66f3fc143
+          rm -f src/main/shell-environment/shell-bookkeeping-variables.ts
+          git checkout f6470c36e275b0818cbcc97f939c2cf66f3fc143 -- src/
+          git diff --exit-code f6470c36e275b0818cbcc97f939c2cf66f3fc143 -- src/
+          pnpm run build:main-bundle
+
+      - name: Run base cases
+        shell: bash
+        run: |
+          set -euo pipefail
+          node .github/shell-env-check/run.mjs --tag base --platform windows --out-dir results/windows --cases 1,2
+
+      - name: Upload Windows results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-shell-check-results
+          path: |
+            results/windows/*.jsonl
+            results/windows/*.json
+            results/windows/*.txt
+            results/windows/*.log
+          retention-days: 7

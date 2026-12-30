@@ -229,7 +229,8 @@ jobs:
         run: |
           set -euo pipefail
           # Probe direct outbound BEFORE firewall
-          sudo -u "$USER" -g 12 curl --noproxy '*' --connect-timeout 4 -ksI https://1.1.1.1 >/dev/null
+          sudo -u "$USER" -g '#12' id
+          sudo -u "$USER" -g '#12' curl --noproxy '*' --connect-timeout 4 -ksI https://1.1.1.1 >/dev/null
           echo "Direct outbound succeeded before firewall"
 
           cat <<'EOF' | sudo pfctl -f -
@@ -242,7 +243,7 @@ jobs:
 
           # Verify outbound blocked for test group 12, runner still online
           set +e
-          sudo -u "$USER" -g 12 curl --noproxy '*' --connect-timeout 4 -ksI https://1.1.1.1 >/dev/null 2>&1
+          sudo -u "$USER" -g '#12' curl --noproxy '*' --connect-timeout 4 -ksI https://1.1.1.1 >/dev/null 2>&1
           BLOCKED_CODE=$?
           set -e
           echo "Blocked probe exit code for group 12: $BLOCKED_CODE" >> "$WORK_DIR/results/firewall.txt"
@@ -253,7 +254,7 @@ jobs:
           curl --noproxy '*' --connect-timeout 4 -ksI https://1.1.1.1 >/dev/null
           echo "Runner outbound still online" >> "$WORK_DIR/results/firewall.txt"
 
-          sudo -u "$USER" -g 12 env \
+          sudo -u "$USER" -g '#12' env \
             HOME="$HOME" \
             CHECK_WORKTREE="$(pwd)" \
             CHECK_WORK_DIR="$WORK_DIR" \

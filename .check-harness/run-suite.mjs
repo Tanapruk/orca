@@ -770,7 +770,13 @@ async function seedTemplate() {
     }
     doc.accountCooldowns = { ...(doc.accountCooldowns || {}), antigravity: marks }
     doc.accountFallbackCooldowns = { ...(doc.accountFallbackCooldowns || {}), antigravity: marks }
-    db.prepare("UPDATE profile_state_documents SET payload = ? WHERE domain='settings'").run(JSON.stringify(doc))
+    const nextPayload = JSON.stringify(doc)
+    const nextHash = sha256Text(nextPayload)
+    db.prepare("UPDATE profile_state_documents SET payload = ?, content_hash = ? WHERE domain='settings'").run(
+      nextPayload,
+      nextHash
+    )
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE);')
   } finally {
     db.close()
   }
@@ -820,10 +826,15 @@ async function openCaseEnv(caseId, scenario) {
     appLogPath: join(OUT_DIR, `${caseId}-app.log`),
     freshData: false
   })
-  const { browser, page } = await waitForCdp(app.cdpUrl)
-  await sleep(1200)
-  await dismissOverlays(page)
-  return { caseDir, profileDir, eventsPath, startsPath, app, browser, page }
+  try {
+    const { browser, page } = await waitForCdp(app.cdpUrl)
+    await sleep(1200)
+    await dismissOverlays(page)
+    return { caseDir, profileDir, eventsPath, startsPath, app, browser, page }
+  } catch (err) {
+    await stopElectron(app, null, null)
+    throw err
+  }
 }
 
 async function getSelectedLabel(page, ids) {

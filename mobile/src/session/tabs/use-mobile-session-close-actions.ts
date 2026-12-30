@@ -215,8 +215,9 @@ export function useMobileSessionCloseActions(scope: MobileSessionCloseActionsSco
       closingTerminalTabsRef.current.add(closingTerminal)
     }
     // Why: closing the open tab lands on its neighbour before the round trip, never on an empty pane.
+    // A terminal moving to a chat lands on that chat instead; a neighbour would drop its pending open.
     const landing =
-      activeSessionTabIdRef.current === tab.id
+      activeSessionTabIdRef.current === tab.id && !options.expectedTerminal
         ? mobileSessionCloseLanding(sessionTabsRef.current, tab.id, closingTogether)
         : undefined
     if (landing) {

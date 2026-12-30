@@ -10,6 +10,16 @@ import type { TerminalProcessInspection } from '../../../src/shared/terminal/pty
 import { STRUCTURED_AGENT_SESSION_CLI_SOURCE_RUNTIME_CAPABILITY } from '../../../src/shared/agent-session/capabilities/structured-agent-session-surface-capabilities'
 import { AGENT_SESSION_CREATE_TAB_PLACEMENT_RUNTIME_CAPABILITY } from '../../../src/shared/agent-session/lifecycle/operations/agent-session-create-capabilities'
 import type { AgentSessionRefusalReference } from '../../../src/shared/agent-session/failures/agent-session-wire-refusals'
+import {
+  closingStopsAgentWork,
+  readUnsentTerminalInput,
+  stopAgentReply
+} from '../../../src/shared/agent-session/view/unsent-terminal-input'
+import { nativeChatTerminalWrite } from '../terminal/session/mobile-session-terminal-operations'
+import { attachMobileCreatedChatDraft } from './native-chat/composer/drafts/mobile-created-chat-draft'
+import { readMobileTerminalDraft } from './native-chat/composer/delivery/mobile-native-chat-send'
+import { getMobileSessionTabTitle } from './tabs/mobile-terminal-tab-agent'
+import { askMobileTerminalStop } from './native-chat/history/MobileTerminalLossConfirm'
 import type { TuiAgent } from '../../../src/shared/agent-launch/catalog/tui-agent'
 import { mobileAgentSessionRefusalText } from './native-chat/agent-session/mobile-agent-session-refusal-text'
 import {
@@ -112,15 +122,20 @@ export async function continueMobileTerminalInChat(
     if (!agent) {
       return
     }
+    let words = ''
     if (closes) {
+      const kept = await settleTerminalLoss(client, scope, source, report)
+      if (kept === null) {
+        return
+      }
+      words = kept
       // The preflight took a round trip, so the pane may now run something else, or its agent
       // another conversation; only this conversation's agent is the user's to stop.
       const recheck = await probeClose()
-      const live = scope.tabState.sessionTabsRef.current.find((tab) => tab.id === source.tab.id)
+      const live = liveTerminalTab(scope, source)
       if (
         recheck.close !== 'close' ||
-        live?.type !== 'terminal' ||
-        live.terminal !== source.terminal ||
+        live?.terminal !== source.terminal ||
         live.agentStatus?.providerSession?.id !== source.providerSessionId ||
         hasUnsettledOrchestrationDispatch(live.agentStatus?.orchestration)
       ) {
@@ -185,6 +200,15 @@ export async function continueMobileTerminalInChat(
       )
     }
     if (result.kind === 'created') {
+      if (words) {
+        attachMobileCreatedChatDraft(
+          scope.route.hostId,
+          scope.route.worktreeId,
+          undefined,
+          result.sessionId,
+          { attachmentIdPrefix: lock, blocks: [{ type: 'text', text: words }] }
+        )
+      }
       scope.selection.pendingSelectionRef.current = withLaunchReply(
         scope.selection.pendingSelectionRef.current,
         lock,
@@ -213,6 +237,52 @@ export async function continueMobileTerminalInChat(
     )
     releaseTerminalCreateLock(scope.creation, lock)
   }
+}
+
+/** Asks once about a running reply and unsent input, then stops the reply. Returns the unsent words
+ *  the chat takes, or null when the terminal stays. */
+async function settleTerminalLoss(
+  client: RpcClient,
+  scope: MobileTerminalChatContinuationScope,
+  source: MobileTerminalChatContinuation,
+  report: (message: string) => void
+): Promise<string | null> {
+  const read = () =>
+    readMobileTerminalDraft(client, source.terminal, PROBE_TIMEOUT_MS).then(readUnsentTerminalInput)
+  const status = () => liveTerminalTab(scope, source)?.agentStatus
+  const stops = closingStopsAgentWork(status())
+  const { loss } = await read()
+  if (stops || loss) {
+    const title =
+      getMobileSessionTabTitle(source.tab, translate, source.agent) ||
+      TUI_AGENT_DISPLAY_NAMES[source.agent]
+    if (!(await askMobileTerminalStop({ title, stops, loss }))) {
+      return null
+    }
+  }
+  if (stops) {
+    const press = () =>
+      nativeChatTerminalWrite.request(client, { terminal: source.terminal, text: '\x1b' })
+    if (!(await stopAgentReply(press, status, () => scope.connection.client !== client))) {
+      report(copy.uncheckable())
+      return null
+    }
+  }
+  // Read again: stopping can put queued messages back, and the person may have typed on.
+  const left = await read()
+  if ((left.loss && left.loss !== loss) || (!stops && closingStopsAgentWork(status()))) {
+    report(copy.terminalChanged())
+    return null
+  }
+  return left.words
+}
+
+function liveTerminalTab(
+  scope: MobileTerminalChatContinuationScope,
+  source: MobileTerminalChatContinuation
+) {
+  const tab = scope.tabState.sessionTabsRef.current.find(({ id }) => id === source.tab.id)
+  return tab?.type === 'terminal' ? tab : undefined
 }
 
 /** The first chat agent the host admits for this conversation, asked before the terminal closes;

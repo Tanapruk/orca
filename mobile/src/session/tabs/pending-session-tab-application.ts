@@ -3,7 +3,13 @@ import { setPendingOpenTarget } from '../../terminal/session/streaming/mobile-te
 import { activateMobileSessionTab } from './mobile-session-tab-activation'
 import type { MobileSessionGroups } from '../mobile-session-groups'
 import type { MobileSessionTab, SessionTabsResult } from './mobile-session-tabs'
-import { pinsLaunchedTerminal, resolvePendingSelection } from './pending-session-selection'
+import { mobileNativeChatScopeKey } from '../native-chat/conversation/mobile-native-chat-scope-key'
+import { moveMobileNativeChatTabDraft } from '../native-chat/composer/drafts/mobile-native-chat-draft-move'
+import {
+  movedTerminalTabId,
+  pinsLaunchedTerminal,
+  resolvePendingSelection
+} from './pending-session-selection'
 import { confirmsMirroredTabSelection } from './session-tab-snapshot-gate'
 
 /** Applies what a snapshot decides about a pending launch or a return to a chat. */
@@ -14,15 +20,22 @@ export function settlePendingSelection(
     connectionRefs,
     selection,
     nativeChat,
-    subscriptions
+    subscriptions,
+    route
   }: Pick<
     MobileSessionGroups,
-    'tabState' | 'creation' | 'connectionRefs' | 'selection' | 'nativeChat' | 'subscriptions'
+    | 'tabState'
+    | 'creation'
+    | 'connectionRefs'
+    | 'selection'
+    | 'nativeChat'
+    | 'subscriptions'
+    | 'route'
   >,
   result: SessionTabsResult,
   tabs: readonly MobileSessionTab[],
   source?: 'list' | 'stream'
-): void {
+): MobileSessionTab | null {
   const { pendingSelectionRef } = selection
   const { selectedSessionTabIdRef } = tabState
   const { nativeChatController } = nativeChat
@@ -40,6 +53,14 @@ export function settlePendingSelection(
     }
     setPendingOpenTarget(subscriptions, launch.landed.id)
   }
+  const movedTabId = movedTerminalTabId(pending)
+  if (launch.landed && movedTabId) {
+    const from = mobileNativeChatScopeKey(route.hostId, route.worktreeId, movedTabId)
+    const to = mobileNativeChatScopeKey(route.hostId, route.worktreeId, launch.landed.id)
+    if (from && to) {
+      moveMobileNativeChatTabDraft(from, to)
+    }
+  }
   if (launch.landed && connectionRefs.clientRef.current) {
     // Launches carry no navigation; persist the pick or this device stays on its old host tab.
     void activateMobileSessionTab(connectionRefs.clientRef.current, {
@@ -50,4 +71,5 @@ export function settlePendingSelection(
       intent: 'user'
     }).catch(() => {})
   }
+  return launch.landed
 }

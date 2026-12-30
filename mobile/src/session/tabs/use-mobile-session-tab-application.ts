@@ -7,6 +7,8 @@ import { dropClosedDocuments } from '../../files/session-documents/mobile-sessio
 import { useOrphanedMarkdownDrafts } from '../../files/session-documents/use-orphaned-markdown-drafts'
 import {
   isRecoveringChatReturn,
+  movedTerminalSelection,
+  movedTerminalTabId,
   pendingSelectionHandle,
   pendingSelectionTabId,
   withoutPendingHandle,
@@ -123,6 +125,12 @@ export function useMobileSessionTabApplication(scope: MobileSessionTabApplicatio
           ...nextTabs
         ]
       }
+      if (!followsHost && result.tabs.length > 0) {
+        pendingSelectionRef.current ??= movedTerminalSelection(
+          currentSessionTabs.find((tab) => tab.id === activeSessionTabIdRef.current),
+          nextTabs
+        )
+      }
       const phoneOwnedTabIds = trackPhoneOwnedDraftTabs(
         draftOwnershipRef,
         `${hostId}\0${worktreeId}`,
@@ -132,7 +140,8 @@ export function useMobileSessionTabApplication(scope: MobileSessionTabApplicatio
       const fromHost = confirmsMirroredTabSelection(result.publicationEpoch)
       const selectionClaims = [
         activeSessionTabIdRef.current,
-        pendingSelectionTabId(pendingSelectionRef.current)
+        pendingSelectionTabId(pendingSelectionRef.current),
+        movedTerminalTabId(pendingSelectionRef.current)
       ].filter((id): id is string => id !== null)
       if (
         result.tabs.length > 0 &&

@@ -12,6 +12,7 @@ import type { RpcClient } from '../../../../transport/rpc/rpc-client-contract'
 import type { ConnectionState } from '../../../../transport/connection/connection-state'
 import type { MobileImageSource } from '../../../../platform/media-picking/media-picker-contract'
 import { takeMobileNativeChatDraftImage } from '../drafts/mobile-native-chat-draft-store'
+import { admitMobileNativeChatUnsent } from '../delivery/mobile-native-chat-unsent-guard'
 import type { PendingNativeChatImage } from './mobile-native-chat-image-attachment'
 import type { MobilePastedImages } from './mobile-native-chat-composer-paste'
 import {
@@ -154,6 +155,19 @@ export function useMobileNativeChatImageAttachments({
       // tabs to send. Shared with the prompt-card writes (answer/permission), so
       // a card tap can't interleave into a mid-flight paste sequence either.
       const operationTerminal = activeHandleRef.current
+      const settleUnsent =
+        client && operationTerminal && !structuredNativeChat
+          ? await admitMobileNativeChatUnsent({
+              client,
+              terminal: operationTerminal,
+              scopeKey,
+              text,
+              seededLaunchDraft: readSeededLaunchDraft()
+            })
+          : (accepted: boolean) => accepted
+      if (!settleUnsent || activeHandleRef.current !== operationTerminal) {
+        return false
+      }
       if (operationTerminal && !acquireMobileNativeChatTerminalWrite(operationTerminal)) {
         onSendError(notSent())
         return false
@@ -231,7 +245,7 @@ export function useMobileNativeChatImageAttachments({
           const outcome = await (intent
             ? baseSend(text, undefined, deadline, undefined, sentAt, intent)
             : baseSend(text, undefined, deadline, undefined, sentAt))
-          return outcome !== 'rejected'
+          return settleUnsent(outcome !== 'rejected')
         }
         const handle = activeHandleRef.current
         if (!client || !handle || !enabled || connState !== 'connected') {
@@ -288,7 +302,7 @@ export function useMobileNativeChatImageAttachments({
             // Drop only chips in this send, including unknown delivery to avoid duplicate retries; preserve newly attached chips.
             removeMobileNativeChatDraftImages(destination, sentImageIds)
           }
-          return outcome !== 'rejected'
+          return settleUnsent(outcome !== 'rejected')
         } catch {
           // Only attempted writes can leave partial input for the next action to heal.
           if (inputWriteStarted) {
